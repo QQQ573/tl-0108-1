@@ -1,6 +1,9 @@
 import Phaser from 'phaser';
 import { GAME_WIDTH, GAME_HEIGHT, ItemCategory, ItemDef, ProcessedItem } from '../types';
 import { LEVELS } from '../data/levels';
+import { generateItemQueue, safeShuffle } from '../game/queueGenerator';
+import { buildConfusionRanking } from '../game/resultStats';
+import { shouldTriggerSupervisorReview, applySafetyScoreDeduction } from '../game/reviewRules';
 
 interface LuggageItem extends Phaser.GameObjects.Container {
   itemDef: ItemDef;
@@ -271,41 +274,11 @@ export class GameScene extends Phaser.Scene {
   }
 
   private safeShuffle<T>(array: T[]): T[] {
-    try {
-      if (Phaser.Utils && Phaser.Utils.Array && typeof Phaser.Utils.Array.Shuffle === 'function') {
-        const copy = [...array];
-        Phaser.Utils.Array.Shuffle(copy);
-        return copy;
-      }
-    } catch (e) {
-      console.warn('Phaser shuffle failed, using fallback:', e);
-    }
-    const copy = [...array];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    return copy;
+    return safeShuffle(array);
   }
 
   private generateItemQueue(level: typeof LEVELS[0]): ItemDef[] {
-    const items = [...level.items];
-    const distractorCount = Math.floor(this.targetCount * level.distractorRatio);
-    const normalCount = this.targetCount - distractorCount;
-
-    const shuffled = this.safeShuffle(items);
-    const queue: ItemDef[] = [];
-
-    for (let i = 0; i < normalCount && i < shuffled.length; i++) {
-      queue.push(shuffled[i]);
-    }
-
-    const distractorItems = this.safeShuffle([...level.items]);
-    for (let i = 0; i < distractorCount; i++) {
-      queue.push(distractorItems[i % distractorItems.length]);
-    }
-
-    return this.safeShuffle(queue);
+    return generateItemQueue(level);
   }
 
   private spawnNextItem() {
@@ -529,17 +502,18 @@ export class GameScene extends Phaser.Scene {
     this.processedCount++;
     this.updateHUD();
 
+    const review = shouldTriggerSupervisorReview(this.consecutiveErrors, correct);
+    this.consecutiveErrors = review.nextConsecutiveErrors;
+
     if (correct) {
-      this.consecutiveErrors = 0;
       this.showFeedback('✅ 正确!', 0x27ae60);
       this.playCorrectEffect(item);
     } else {
-      this.consecutiveErrors++;
-      this.safetyScore = Math.max(0, this.safetyScore - 10);
+      this.safetyScore = applySafetyScoreDeduction(this.safetyScore, false);
       this.showFeedback('❌ 错误! -10分', 0xe74c3c);
       this.updateHUD();
 
-      if (this.consecutiveErrors >= 2) {
+      if (review.triggerReview) {
         this.playWrongEffect(item, () => {
           this.triggerSupervisorReview(item);
         });
@@ -736,33 +710,7 @@ export class GameScene extends Phaser.Scene {
       ? totalItems.reduce((sum, i) => sum + i.timeSeconds, 0) / totalItems.length
       : 0;
 
-    const mistakeMap = new Map<string, Map<string, number>>();
-    totalItems.filter(i => !i.correct).forEach(i => {
-      const label = i.def.label;
-      const mistake = ZONE_LABELS[i.assignedCategory];
-      if (!mistakeMap.has(label)) {
-        mistakeMap.set(label, new Map());
-      }
-      const catMap = mistakeMap.get(label)!;
-      catMap.set(mistake, (catMap.get(mistake) || 0) + 1);
-    });
-
-    const confusionRanking = Array.from(mistakeMap.entries())
-      .map(([label, mistakes]) => {
-        let total = 0;
-        let mostCommon = '';
-        let mostCommonCount = 0;
-        mistakes.forEach((count, mistake) => {
-          total += count;
-          if (count > mostCommonCount) {
-            mostCommonCount = count;
-            mostCommon = mistake;
-          }
-        });
-        return { itemLabel: label, timesMisclassified: total, commonMistake: mostCommon };
-      })
-      .sort((a, b) => b.timesMisclassified - a.timesMisclassified)
-      .slice(0, 5);
+    const confusionRanking = buildConfusionRanking(totalItems);
 
     this.scene.start('ResultsScene', {
       levelIndex: this.levelIndex,
